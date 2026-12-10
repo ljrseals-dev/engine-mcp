@@ -4,6 +4,59 @@
 // 2.5D lit-pixel scene and render it. All edits are transactional: a failed edit changes
 // nothing, a successful edit can be undone.
 
+**"GPU shader ports are next"** means the Modern Cinema pipeline currently runs on the CPU, about 1 second per frame. The next step is rewriting each stage as shader programs (HLSL, GLSL, WGSL) that run on the graphics card, so it can render in real time. The CPU code stays as the reference the shaders get checked against.
+
+**Unreal MCP** (Experimental, per Epic's docs) puts an MCP server inside the Unreal Editor. Any MCP-compatible AI agent can connect over local HTTP at `127.0.0.1:8000/mcp` and call tools. Those tools spawn actors, build Blueprints, author materials, and run tests. Tools are grouped into toolsets, and you can add your own. Read, Write and Execute flags mark what each tool can change. There is no authentication, so it is local-only.
+
+**Can I build an Unreal-type engine where AI, including offline models, edits a game-engine-docs project into a complete game?** I can't build an Unreal-class engine, but I can build the equivalent slice, and it fits your repo:
+
+- **`engine-mcp` module:** a JSON-RPC server with `initialize`, `tools/list` and `tools/call`. It would expose your existing modules as tools: create and edit entities, place layers, lights and sprites, change Modern Cinema parameters, render a frame and return the image, and run tests. It would use Read/Write/Execute flags and an undo log so a bad AI edit can be reverted.
+- **Offline models:** MCP doesn't care which model is on the other end. A local runner such as llama.cpp or Ollama can connect, or a small adapter can feed tool calls to its local endpoint. Small local models are noticeably worse at reliable tool calling, so I'd add strict argument validation and constrained output.
+- **What I can't promise:** that a model turns this into a complete game. The engine gives the model safe hands. Design quality and finishing still depend on the model and on you. I also can't test against real models from here, only against scripted tool calls.
+
+Should the first version talk over stdio (simplest, dependency-free, works with local agents) or loopback HTTP like Unreal's?
+
+Going with stdio. Building `engine-mcp` now: JSON, MCP server, Modern Cinema tools, tests, docs.
+
+Tests found a mistake in my test, not the encoder: the IEND CRC is the last four bytes of the PNG, and I indexed the wrong offset. Fixing that and continuing.
+
+Tests pass under the sanitizers. Now wiring it into CMake and the docs.
+
+I built `engine-mcp`, an MCP server that lets an AI agent build and render Modern Cinema scenes. It works over stdio. HTTP is not built.
+
+**What it does:** `engine_mcp_server` exposes 13 `cinema_*` tools. An agent can add parallax layers and lights, move the camera, tune any pipeline parameter, undo edits, and render. A render returns a PNG, so a vision-capable model can look at its own result and iterate.
+
+**Safety:**
+- Every tool is Read, Write or Execute, and `--read-only` / `--no-execute` block the others.
+- Arguments are checked against each tool's schema before anything runs, and out-of-range values are refused.
+- Failed edits change nothing.
+- File writes only happen with `--out`, to fixed filenames.
+- There is no authentication, so keep it on stdio.
+
+**Offline models:** the server doesn't care which model drives it. Any local MCP client can connect, or you can write a small loop that sends `tools/list` to a local model and runs its tool calls. Small local models call tools less reliably, so `--tool-search` shrinks the tool list for them. `docs/MCP.md` covers this.
+
+**Verification (GCC only, no CMake):**
+- The new files compile without warnings under the repo's strict flags.
+- Both test suites (cinema and MCP) pass under AddressSanitizer and UndefinedBehaviorSanitizer.
+- A scripted client drove the real executable over stdio: initialize, tool list, scene edits, a rejected out-of-range value, render, and undo. The returned PNG decoded correctly.
+- Not run: CMake targets, CI, Clang or MSVC, a production MCP client, or any language model.
+
+**Limits:** this edits a look, not a game. It has no tools for the ECS, physics, assets or gameplay logic, so "AI turns this into a complete game" is not something it does yet. The next step would be those toolsets, then HTTP.
+
+Files are in `/mnt/user-data/outputs`:
+- game-engine-docs-cinema-mcp.zip (full repo, includes Modern Cinema and `engine-mcp`)
+- engine-mcp-module-only.zip (just the new MCP files)
+
+I removed the earlier `game-engine-docs-cinema.zip` and `engine-cinema-module-only.zip` from outputs because the new full zip supersedes them.
+
+No in principle, but today the answer is mostly yes, because I haven't built saving yet.
+
+- **What exists now:** the scene lives only in memory while `engine_mcp_server` runs. When it stops, the layers, lights, camera and parameters are gone. The PPMs and PNGs it writes are just pictures, not reloadable maps. Undo history is lost too.
+- **What a "map" is here:** a short list of layers, lights, camera and settings. It isn't a tile map or a level with gameplay. That is small enough to save as a single JSON file and reuse across games.
+- **The fix:** add `cinema_save_scene` and `cinema_load_scene`, with scenes stored in one folder you choose, so one scene can be reused or used as a template in other games. Loads would be validated the same way as edits, so a bad file can't corrupt anything.
+
+Say **go** and I'll build it with tests and send a new zip.
+
 A modular C++20 3D game-engine foundation with a headless, deterministic development path. The repository is deliberately documented so offline LLMs and coding agents can continue engineering work without network access or prior conversation history. The current build includes ten compiled engine modules and a deterministic Null rendering backend; it is not yet a complete desktop or GPU-rendering engine.
 
 - **Project version:** 0.1.0
