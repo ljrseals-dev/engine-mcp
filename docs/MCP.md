@@ -82,6 +82,7 @@ Limits: messages over 4 MiB are refused; JSON nesting over 32 levels is refused.
 | `cinema_save_scene` | Write | Write the current scene as JSON (`--scenes` required) |
 | `cinema_load_scene` | Write | Replace the in-memory scene from JSON (validated, undoable) |
 | `cinema_undo` / `cinema_redo` / `cinema_reset` | Write | History |
+| `cinema_video_prompt` | Read | Scene → text prompt for an external AI video model (offline, nothing sent) |
 | `cinema_render` | Execute | Returns a PNG of a chosen stage plus per-stage hashes and work counters |
 
 `cinema_render` returns an MCP `image` block, so a vision-capable model can look at its
@@ -134,6 +135,7 @@ Practical notes, none of which have been tested against specific models here:
 - Only the Modern Cinema scene is exposed. There are no tools for the ECS, physics,
   assets, or gameplay logic, so this edits a look, not a game.
 - No HTTP/SSE transport, no authentication, no resources or prompts.
-- Layers are procedural plates; importing artwork is not exposed yet.
+- Layers are procedural plates; importing artwork (including generated textures or SVG) is not exposed yet.
+- No third-party services: the server makes no network calls and holds no API keys.
 - Verified with a scripted JSON-RPC client and unit tests only; not with a production MCP
   client or any language model.

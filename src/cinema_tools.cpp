@@ -8,6 +8,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <string>
 #include <type_traits>
 
 namespace engine::mcp {
@@ -145,7 +146,8 @@ Json plate_to_json(const PlateSpec& p) {
     return j;
 }
 
-Json document_to_json(const CinemaDocument& d, const CinemaSession& s) {
+// Shared by cinema_get_scene and the scene file writer so the two can never drift apart.
+Json document_body(const CinemaDocument& d) {
     Json j = Json::object();
     j.set("width", static_cast<double>(d.width));
     j.set("height", static_cast<double>(d.height));
@@ -185,6 +187,11 @@ Json document_to_json(const CinemaDocument& d, const CinemaSession& s) {
     cam.set("focal_length_mm", static_cast<double>(d.camera.focal_length_mm));
     cam.set("sensor_height_mm", static_cast<double>(d.camera.sensor_height_mm));
     j.set("camera", std::move(cam));
+    return j;
+}
+
+Json document_to_json(const CinemaDocument& d, const CinemaSession& s) {
+    Json j = document_body(d);
     j.set("undo_depth", static_cast<double>(s.undo_depth()));
     j.set("redo_depth", static_cast<double>(s.redo_depth()));
     return j;
@@ -452,44 +459,8 @@ Json scene_to_json(const CinemaDocument& d) {
     Json j = Json::object();
     j.set("format", "engine-cinema-scene");
     j.set("version", static_cast<double>(kSceneFormatVersion));
-    j.set("width", static_cast<double>(d.width));
-    j.set("height", static_cast<double>(d.height));
-    Json layers = Json::array();
-    for (const CinemaLayerSpec& l : d.layers) {
-        Json e = Json::object();
-        e.set("name", l.name);
-        e.set("scroll_factor", static_cast<double>(l.scroll_factor));
-        e.set("depth01", static_cast<double>(l.depth01));
-        e.set("backplate", l.backplate);
-        e.set("plate", plate_to_json(l.plate));
-        layers.push(std::move(e));
-    }
-    j.set("layers", std::move(layers));
-    Json lights = Json::array();
-    for (const CinemaLightSpec& l : d.lights) {
-        Json e = Json::object();
-        e.set("name", l.name);
-        e.set("x", static_cast<double>(l.light.position.x));
-        e.set("y", static_cast<double>(l.light.position.y));
-        e.set("z_m", static_cast<double>(l.light.position.z));
-        Json c = Json::array();
-        c.push(static_cast<double>(l.light.color.x));
-        c.push(static_cast<double>(l.light.color.y));
-        c.push(static_cast<double>(l.light.color.z));
-        e.set("color", std::move(c));
-        e.set("intensity", static_cast<double>(l.light.intensity));
-        e.set("radius", static_cast<double>(l.light.radius));
-        lights.push(std::move(e));
-    }
-    j.set("lights", std::move(lights));
-    Json cam = Json::object();
-    cam.set("x", static_cast<double>(d.camera.position_px.x));
-    cam.set("y", static_cast<double>(d.camera.position_px.y));
-    cam.set("zoom", static_cast<double>(d.camera.zoom));
-    cam.set("height_m", static_cast<double>(d.camera.height_m));
-    cam.set("focal_length_mm", static_cast<double>(d.camera.focal_length_mm));
-    cam.set("sensor_height_mm", static_cast<double>(d.camera.sensor_height_mm));
-    j.set("camera", std::move(cam));
+    const Json body = document_body(d);
+    for (std::size_t i = 0; i < body.size(); ++i) j.set(body.keys()[i], body.items()[i]);
     j.set("params", params_to_json(d.params));
     return j;
 }
@@ -642,6 +613,86 @@ std::vector<std::string> list_scene_files(const CinemaSession& session) {
     }
     std::sort(names.begin(), names.end());
     return names;
+}
+
+// ---------------------------------------------------------------------------
+// Video prompt (scene -> text prompt for an external video model; offline, no network)
+// ---------------------------------------------------------------------------
+const char* color_word(const cinema::Vec3& c) {
+    const float mx = std::max({c.x, c.y, c.z});
+    const float mn = std::min({c.x, c.y, c.z});
+    const float d = mx - mn;
+    if (mx < 0.05F) return "dim";
+    if (d < 0.12F * mx) return "neutral white";
+    float h = 0.0F;
+    if (mx == c.x) h = std::fmod((c.y - c.z) / d, 6.0F);
+    else if (mx == c.y) h = (c.z - c.x) / d + 2.0F;
+    else h = (c.x - c.y) / d + 4.0F;
+    h *= 60.0F;
+    if (h < 0.0F) h += 360.0F;
+    if (h < 20.0F || h >= 340.0F) return "red";
+    if (h < 45.0F) return "orange";
+    if (h < 70.0F) return "golden";
+    if (h < 160.0F) return "green";
+    if (h < 200.0F) return "cyan";
+    if (h < 260.0F) return "blue";
+    if (h < 300.0F) return "violet";
+    return "magenta";
+}
+
+Json video_prompt(const CinemaDocument& d, const std::string& motion, const std::string& notes, int duration_s) {
+    const CinemaParams& p = d.params;
+    bool has_sky = false;
+    bool has_moon = false;
+    std::size_t ridges = 0;
+    for (const CinemaLayerSpec& l : d.layers) {
+        if (l.plate.sky) {
+            has_sky = true;
+            has_moon = has_moon || l.plate.moon;
+        } else {
+            ++ridges;
+        }
+    }
+
+    std::string out = "A ";
+    out += ridges >= 4 ? "deeply layered" : (ridges >= 2 ? "layered" : "simple");
+    out += " 2.5D parallax landscape";
+    if (has_sky) out += has_moon ? " under a night sky with a crescent moon" : " under an open gradient sky";
+    out += ", " + std::to_string(ridges) + " receding ridge silhouettes with atmospheric depth.";
+
+    if (!d.lights.empty()) {
+        out += " Lit by";
+        for (std::size_t i = 0; i < d.lights.size(); ++i) {
+            out += (i == 0 ? " " : (i + 1 == d.lights.size() ? " and " : ", "));
+            out += std::string("a ") + color_word(d.lights[i].light.color) + " point light";
+        }
+        out += ".";
+    }
+    if (p.enable_fog && p.fog.density > 0.05F) {
+        out += p.fog.density > 2.0F ? " Thick volumetric fog" : " Soft volumetric haze";
+        out += p.fog.light_gain > 1.0F ? " catching the light in visible shafts." : " hanging in the valleys.";
+    }
+    if (p.enable_bloom && p.bloom.intensity > 0.05F) {
+        out += p.bloom.anamorphic_ratio > 0.3F ? " Horizontal anamorphic bloom streaks." : " Gentle glow around bright areas.";
+    }
+
+    const float focal = d.camera.focal_length_mm;
+    out += focal >= 85.0F ? " Telephoto lens compression"
+                          : (focal <= 28.0F ? " Wide-angle lens" : " Natural lens perspective");
+    out += p.enable_dof && p.dof.max_blur_px > 1.0F ? " with shallow depth of field." : ".";
+    if (p.enable_system_g && std::fabs(p.system_g.bend) > 0.1F) out += " Gently curved, warped horizon.";
+    if (p.enable_grain && p.grain.intensity > 0.02F) out += " Fine film grain.";
+
+    if (!motion.empty()) out += " Motion: " + motion + ".";
+    else out += " Motion: slow lateral camera pan with parallax between layers; foreground ridges move faster than distant ones.";
+    if (!notes.empty()) out += " " + notes;
+
+    Json j = Json::object();
+    j.set("prompt", out);
+    j.set("negative_prompt", "text, watermark, logo, people, flicker, jitter, warped geometry, low quality");
+    j.set("duration_s", static_cast<double>(duration_s));
+    j.set("aspect", std::to_string(d.width) + "x" + std::to_string(d.height));
+    return j;
 }
 
 } // namespace
@@ -913,6 +964,28 @@ void register_cinema_tools(ToolRegistry& registry, CinemaSession& session) {
             "Render the scene through the nine-stage pipeline. Returns a PNG of the chosen stage plus per-stage "
             "hashes and work counters. Takes about a second at 640x360.",
             schema(std::move(p)), Access::Execute, [&session](const Json& a) { return render_tool(session, a); });
+    }
+    {
+        Json p = Json::object();
+        Json motion = prop("string", "Optional motion description, e.g. 'slow dolly forward through the mist'");
+        motion.set("maxLength", 300);
+        p.set("motion", std::move(motion));
+        Json notes = prop("string", "Optional extra style notes appended verbatim");
+        notes.set("maxLength", 200);
+        p.set("style_notes", std::move(notes));
+        p.set("duration_s", num_prop("Clip length in seconds", 1, 20, true));
+        add("cinema_video_prompt",
+            "Describe the current scene as a text prompt for an AI video generator (layers, lights, fog, bloom, "
+            "lens, motion). Deterministic and offline: nothing is sent anywhere.",
+            schema(std::move(p)), Access::Read, [&session](const Json& a) {
+                std::string motion;
+                std::string notes;
+                int duration = 5;
+                if (const Json* m = a.find("motion"); m != nullptr) motion = m->as_string();
+                if (const Json* n = a.find("style_notes"); n != nullptr) notes = n->as_string();
+                if (const Json* t = a.find("duration_s"); t != nullptr) duration = static_cast<int>(t->as_number());
+                return ToolResult::text(video_prompt(session.document(), motion, notes, duration).dump());
+            });
     }
 }
 
