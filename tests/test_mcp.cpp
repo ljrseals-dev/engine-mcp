@@ -5,6 +5,8 @@
 
 #include <cassert>
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <string>
 #include <vector>
@@ -177,7 +179,7 @@ int main() {
     CinemaSession session;
     ToolRegistry creg;
     register_cinema_tools(creg, session);
-    assert(creg.tools().size() == 13);
+    assert(creg.tools().size() == 16);  // 13 core + save/load/list
     Server cs(creg, ServerOptions{});
 
     assert(is_error(rpc(cs, call_msg(1, "cinema_render", "{}"))));                     // no layers yet
@@ -257,6 +259,67 @@ int main() {
     assert(!is_error(rpc(rserver, call_msg(7, "cinema_render", R"({"stage":"fog","max_width":32})"))));
     assert(is_error(rpc(rserver, call_msg(8, "cinema_render", R"({"stage":"bogus"})"))));
     assert(is_error(rpc(rserver, call_msg(9, "cinema_render", R"({"save_ppm":true})"))));  // no output dir configured
+
+    // --- Scene save / load ----------------------------------------------------
+    // Without --scenes, persistence tools error clearly and change nothing.
+    assert(is_error(rpc(cs, call_msg(60, "cinema_save_scene", R"({"name":"demo"})"))));
+    assert(first_text(rpc(cs, call_msg(61, "cinema_list_scenes", "{}")) ) == "[]");
+
+    namespace fs = std::filesystem;
+    const fs::path scenes = fs::temp_directory_path() / "engine_mcp_test_scenes";
+    fs::remove_all(scenes);
+    fs::create_directories(scenes);
+
+    CinemaSession persist_session(/*output_dir=*/{}, scenes.string());
+    ToolRegistry preg;
+    register_cinema_tools(preg, persist_session);
+    Server ps(preg, ServerOptions{});
+
+    assert(!is_error(rpc(ps, call_msg(1, "cinema_set_resolution", R"({"width":96,"height":54})"))));
+    assert(!is_error(rpc(ps, call_msg(2, "cinema_set_layer",
+        R"({"name":"sky","backplate":true,"scroll_factor":0.03,"depth01":0,"plate":{"sky":true,"moon":true,"width":96,"height":54}})"))));
+    assert(!is_error(rpc(ps, call_msg(3, "cinema_set_layer",
+        R"({"name":"ridge","scroll_factor":0.38,"depth01":0.6,"plate":{"width":96,"height":54,"seed":42}})"))));
+    assert(!is_error(rpc(ps, call_msg(4, "cinema_set_light", R"({"name":"lamp","x":48,"y":30,"z_m":3,"color":[1,0.8,0.5]})"))));
+    assert(!is_error(rpc(ps, call_msg(5, "cinema_set_param", R"({"name":"fog.anisotropy","value":0.55})"))));
+    assert(!is_error(rpc(ps, call_msg(6, "cinema_set_camera", R"({"x":12,"zoom":1.25})"))));
+
+    assert(is_error(rpc(ps, call_msg(7, "cinema_save_scene", R"({"name":"../escape"})"))));  // path injection
+    assert(is_error(rpc(ps, call_msg(8, "cinema_save_scene", R"({"name":""})"))));
+    assert(!is_error(rpc(ps, call_msg(9, "cinema_save_scene", R"({"name":"demo"})"))));
+    assert(fs::is_regular_file(scenes / "demo.json"));
+
+    const std::string listed = first_text(rpc(ps, call_msg(10, "cinema_list_scenes", "{}")));
+    assert(listed.find("demo") != std::string::npos);
+
+    // Mutate, then load restores the saved state (and is undoable).
+    assert(!is_error(rpc(ps, call_msg(11, "cinema_reset", "{}"))));
+    assert(persist_session.document().layers.empty());
+    assert(!is_error(rpc(ps, call_msg(12, "cinema_load_scene", R"({"name":"demo"})"))));
+    assert(persist_session.document().layers.size() == 2);
+    assert(persist_session.document().layers[1].plate.seed == 42);
+    assert(persist_session.document().lights.size() == 1);
+    assert(persist_session.document().camera.zoom == 1.25F);
+    assert(persist_session.document().params.fog.anisotropy == 0.55F);
+    assert(persist_session.document().width == 96 && persist_session.document().height == 54);
+
+    assert(!is_error(rpc(ps, call_msg(13, "cinema_undo", "{}"))));  // load is undoable
+    assert(persist_session.document().layers.empty());
+    assert(!is_error(rpc(ps, call_msg(14, "cinema_redo", "{}"))));
+    assert(persist_session.document().layers.size() == 2);
+
+    // Corrupt file is rejected; in-memory scene unchanged.
+    {
+        std::ofstream bad(scenes / "bad.json");
+        bad << R"({"format":"engine-cinema-scene","version":1,"layers":[{"name":"x","depth01":9.0}]})";
+    }
+    assert(is_error(rpc(ps, call_msg(15, "cinema_load_scene", R"({"name":"bad"})"))));
+    assert(persist_session.document().layers.size() == 2);  // unchanged
+
+    // Missing scene.
+    assert(is_error(rpc(ps, call_msg(16, "cinema_load_scene", R"({"name":"nope"})"))));
+
+    fs::remove_all(scenes);
 
     std::cout << "MCP_PASS\n";
     return 0;

@@ -5,6 +5,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
 #include <functional>
 #include <type_traits>
 
@@ -400,6 +402,248 @@ auto find_named(std::vector<T>& v, const std::string& name) {
     return std::find_if(v.begin(), v.end(), [&](const T& e) { return e.name == name; });
 }
 
+// ---------------------------------------------------------------------------
+// Scene file I/O (JSON, validated on load)
+// ---------------------------------------------------------------------------
+bool is_safe_scene_name(const std::string& name) {
+    if (name.empty() || name.size() > kMaxSceneNameLength) return false;
+    for (char c : name) {
+        const bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+                        c == '_' || c == '-' || c == '.';
+        if (!ok) return false;
+    }
+    // Disallow path components and hidden-style names.
+    if (name == "." || name == ".." || name.front() == '.') return false;
+    return true;
+}
+
+std::string scene_path(const CinemaSession& session, const std::string& name) {
+    namespace fs = std::filesystem;
+    return (fs::path(session.scenes_dir()) / (name + ".json")).string();
+}
+
+Json params_to_json(const CinemaParams& params) {
+    CinemaParams copy = params;
+    Json j = Json::object();
+    for (const ParamDef& d : param_table()) j.set(d.name, d.get(copy));
+    return j;
+}
+
+// Applies params object into `out`. Unknown keys are ignored; out-of-range values error.
+std::string apply_params_json(const Json* obj, CinemaParams& out) {
+    if (obj == nullptr) return {};
+    if (!obj->is_object()) return "params must be an object";
+    for (const ParamDef& d : param_table()) {
+        const Json* v = obj->find(d.name);
+        if (v == nullptr) continue;
+        double value = 0.0;
+        if (v->is_number()) value = v->as_number();
+        else if (v->is_bool()) value = v->as_bool() ? 1.0 : 0.0;
+        else return "params." + d.name + " must be a number or boolean";
+        if (value < d.lo || value > d.hi) {
+            return "params." + d.name + " out of range [" + Json(d.lo).dump() + ", " + Json(d.hi).dump() + "]";
+        }
+        d.set(out, value);
+    }
+    return {};
+}
+
+Json scene_to_json(const CinemaDocument& d) {
+    Json j = Json::object();
+    j.set("format", "engine-cinema-scene");
+    j.set("version", static_cast<double>(kSceneFormatVersion));
+    j.set("width", static_cast<double>(d.width));
+    j.set("height", static_cast<double>(d.height));
+    Json layers = Json::array();
+    for (const CinemaLayerSpec& l : d.layers) {
+        Json e = Json::object();
+        e.set("name", l.name);
+        e.set("scroll_factor", static_cast<double>(l.scroll_factor));
+        e.set("depth01", static_cast<double>(l.depth01));
+        e.set("backplate", l.backplate);
+        e.set("plate", plate_to_json(l.plate));
+        layers.push(std::move(e));
+    }
+    j.set("layers", std::move(layers));
+    Json lights = Json::array();
+    for (const CinemaLightSpec& l : d.lights) {
+        Json e = Json::object();
+        e.set("name", l.name);
+        e.set("x", static_cast<double>(l.light.position.x));
+        e.set("y", static_cast<double>(l.light.position.y));
+        e.set("z_m", static_cast<double>(l.light.position.z));
+        Json c = Json::array();
+        c.push(static_cast<double>(l.light.color.x));
+        c.push(static_cast<double>(l.light.color.y));
+        c.push(static_cast<double>(l.light.color.z));
+        e.set("color", std::move(c));
+        e.set("intensity", static_cast<double>(l.light.intensity));
+        e.set("radius", static_cast<double>(l.light.radius));
+        lights.push(std::move(e));
+    }
+    j.set("lights", std::move(lights));
+    Json cam = Json::object();
+    cam.set("x", static_cast<double>(d.camera.position_px.x));
+    cam.set("y", static_cast<double>(d.camera.position_px.y));
+    cam.set("zoom", static_cast<double>(d.camera.zoom));
+    cam.set("height_m", static_cast<double>(d.camera.height_m));
+    cam.set("focal_length_mm", static_cast<double>(d.camera.focal_length_mm));
+    cam.set("sensor_height_mm", static_cast<double>(d.camera.sensor_height_mm));
+    j.set("camera", std::move(cam));
+    j.set("params", params_to_json(d.params));
+    return j;
+}
+
+// Parses and validates a scene JSON into `out`. Returns empty on success, else an error.
+std::string document_from_json(const Json& root, CinemaDocument& out) {
+    if (!root.is_object()) return "scene root must be an object";
+    if (const Json* fmt = root.find("format"); fmt == nullptr || !fmt->is_string() ||
+        fmt->as_string() != "engine-cinema-scene") {
+        return "missing or invalid format (expected \"engine-cinema-scene\")";
+    }
+    if (const Json* ver = root.find("version"); ver == nullptr || !ver->is_number()) {
+        return "missing version";
+    } else {
+        const int v = static_cast<int>(std::llround(ver->as_number()));
+        if (v < 1 || v > kSceneFormatVersion) return "unsupported scene version " + Json(static_cast<double>(v)).dump();
+    }
+
+    CinemaDocument d;
+    if (const Json* w = root.find("width"); w != nullptr && w->is_number()) {
+        const auto n = static_cast<std::uint32_t>(std::llround(w->as_number()));
+        if (n < 16 || n > 1280) return "width out of range [16, 1280]";
+        d.width = n;
+    }
+    if (const Json* h = root.find("height"); h != nullptr && h->is_number()) {
+        const auto n = static_cast<std::uint32_t>(std::llround(h->as_number()));
+        if (n < 16 || n > 720) return "height out of range [16, 720]";
+        d.height = n;
+    }
+
+    if (const Json* layers = root.find("layers"); layers != nullptr) {
+        if (!layers->is_array()) return "layers must be an array";
+        if (layers->size() > kMaxCinemaLayers) return "too many layers (max 16)";
+        for (const Json& e : layers->items()) {
+            if (!e.is_object()) return "each layer must be an object";
+            const Json* name = e.find("name");
+            if (name == nullptr || !name->is_string() || name->as_string().empty() ||
+                name->as_string().size() > kMaxSceneNameLength) {
+                return "layer name missing or invalid";
+            }
+            CinemaLayerSpec layer;
+            layer.name = name->as_string();
+            read_float(e, "scroll_factor", layer.scroll_factor);
+            read_float(e, "depth01", layer.depth01);
+            read_bool(e, "backplate", layer.backplate);
+            if (layer.scroll_factor < 0.0F || layer.scroll_factor > 4.0F) return "layer scroll_factor out of range";
+            if (layer.depth01 < 0.0F || layer.depth01 > 1.0F) return "layer depth01 out of range";
+            read_plate(e.find("plate"), layer.plate);
+            if (layer.plate.width < 16 || layer.plate.width > 2048 || layer.plate.height < 16 ||
+                layer.plate.height > 2048) {
+                return "layer plate size out of range [16, 2048]";
+            }
+            d.layers.push_back(std::move(layer));
+        }
+    }
+
+    if (const Json* lights = root.find("lights"); lights != nullptr) {
+        if (!lights->is_array()) return "lights must be an array";
+        if (lights->size() > kMaxCinemaLights) return "too many lights (max 8)";
+        for (const Json& e : lights->items()) {
+            if (!e.is_object()) return "each light must be an object";
+            const Json* name = e.find("name");
+            if (name == nullptr || !name->is_string() || name->as_string().empty() ||
+                name->as_string().size() > kMaxSceneNameLength) {
+                return "light name missing or invalid";
+            }
+            CinemaLightSpec light;
+            light.name = name->as_string();
+            read_float(e, "x", light.light.position.x);
+            read_float(e, "y", light.light.position.y);
+            read_float(e, "z_m", light.light.position.z);
+            read_float(e, "intensity", light.light.intensity);
+            read_float(e, "radius", light.light.radius);
+            if (const Json* c = e.find("color"); c != nullptr) {
+                if (!c->is_array() || c->size() != 3) return "light color must be [r,g,b]";
+                light.light.color.x = static_cast<float>(c->items()[0].as_number());
+                light.light.color.y = static_cast<float>(c->items()[1].as_number());
+                light.light.color.z = static_cast<float>(c->items()[2].as_number());
+            }
+            if (light.light.position.z < 0.1F || light.light.position.z > 500.0F) {
+                return "light z_m out of range [0.1, 500]";
+            }
+            d.lights.push_back(std::move(light));
+        }
+    }
+
+    if (const Json* cam = root.find("camera"); cam != nullptr) {
+        if (!cam->is_object()) return "camera must be an object";
+        read_float(*cam, "x", d.camera.position_px.x);
+        read_float(*cam, "y", d.camera.position_px.y);
+        read_float(*cam, "zoom", d.camera.zoom);
+        read_float(*cam, "height_m", d.camera.height_m);
+        read_float(*cam, "focal_length_mm", d.camera.focal_length_mm);
+        read_float(*cam, "sensor_height_mm", d.camera.sensor_height_mm);
+    }
+
+    if (std::string err = apply_params_json(root.find("params"), d.params); !err.empty()) return err;
+
+    out = std::move(d);
+    return {};
+}
+
+std::string write_scene_file(const CinemaSession& session, const std::string& name, const CinemaDocument& doc) {
+    namespace fs = std::filesystem;
+    if (session.scenes_dir().empty()) return "scenes directory not configured (pass --scenes DIR)";
+    if (!is_safe_scene_name(name)) {
+        return "invalid scene name (use 1–48 chars: A–Z a–z 0–9 _ - .)";
+    }
+    std::error_code ec;
+    fs::create_directories(session.scenes_dir(), ec);
+    if (ec) return "failed to create scenes directory: " + ec.message();
+    const fs::path path = fs::path(session.scenes_dir()) / (name + ".json");
+    const std::string text = scene_to_json(doc).dump();
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    if (!out) return "failed to open scene file for writing";
+    out.write(text.data(), static_cast<std::streamsize>(text.size()));
+    if (!out) return "failed to write scene file";
+    return {};
+}
+
+std::string read_scene_file(const CinemaSession& session, const std::string& name, CinemaDocument& out) {
+    namespace fs = std::filesystem;
+    if (session.scenes_dir().empty()) return "scenes directory not configured (pass --scenes DIR)";
+    if (!is_safe_scene_name(name)) {
+        return "invalid scene name (use 1–48 chars: A–Z a–z 0–9 _ - .)";
+    }
+    const fs::path path = fs::path(session.scenes_dir()) / (name + ".json");
+    std::ifstream in(path, std::ios::binary);
+    if (!in) return "scene not found: " + name;
+    std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    std::string parse_err;
+    const std::optional<Json> root = Json::parse(text, &parse_err);
+    if (!root.has_value()) return "invalid JSON: " + parse_err;
+    return document_from_json(*root, out);
+}
+
+std::vector<std::string> list_scene_files(const CinemaSession& session) {
+    namespace fs = std::filesystem;
+    std::vector<std::string> names;
+    if (session.scenes_dir().empty()) return names;
+    std::error_code ec;
+    if (!fs::is_directory(session.scenes_dir(), ec)) return names;
+    for (const fs::directory_entry& e : fs::directory_iterator(session.scenes_dir(), ec)) {
+        if (ec) break;
+        if (!e.is_regular_file(ec)) continue;
+        const fs::path p = e.path();
+        if (p.extension() != ".json") continue;
+        const std::string stem = p.stem().string();
+        if (is_safe_scene_name(stem)) names.push_back(stem);
+    }
+    std::sort(names.begin(), names.end());
+    return names;
+}
+
 } // namespace
 
 // ---------------------------------------------------------------------------
@@ -613,6 +857,48 @@ void register_cinema_tools(ToolRegistry& registry, CinemaSession& session) {
                 d = CinemaDocument{};
                 return {};
             });
+        });
+    {
+        Json p = Json::object();
+        Json name = prop("string", "Scene name (becomes <name>.json in the scenes directory)");
+        name.set("maxLength", static_cast<double>(kMaxSceneNameLength));
+        p.set("name", std::move(name));
+        add("cinema_save_scene",
+            "Save the current scene (layers, lights, camera, resolution, parameters) as JSON under the "
+            "server's scenes directory. Overwrites an existing file with the same name. Requires --scenes DIR.",
+            schema(std::move(p), {"name"}), Access::Write, [&session](const Json& a) {
+                const std::string name = a.find("name")->as_string();
+                if (std::string err = write_scene_file(session, name, session.document()); !err.empty()) {
+                    return ToolResult::error(std::move(err));
+                }
+                return ToolResult::text("saved " + name);
+            });
+    }
+    {
+        Json p = Json::object();
+        Json name = prop("string", "Scene name to load (without .json)");
+        name.set("maxLength", static_cast<double>(kMaxSceneNameLength));
+        p.set("name", std::move(name));
+        add("cinema_load_scene",
+            "Load a previously saved scene by name, replacing the in-memory scene. Validated the same way as "
+            "edits; a bad file changes nothing. Undoable. Requires --scenes DIR.",
+            schema(std::move(p), {"name"}), Access::Write, [&session](const Json& a) {
+                const std::string name = a.find("name")->as_string();
+                CinemaDocument loaded;
+                if (std::string err = read_scene_file(session, name, loaded); !err.empty()) {
+                    return ToolResult::error(std::move(err));
+                }
+                return edited(session, "loaded " + name, [&](CinemaDocument& d) -> std::string {
+                    d = std::move(loaded);
+                    return {};
+                });
+            });
+    }
+    add("cinema_list_scenes", "List saved scene names in the scenes directory (empty if none or --scenes not set).",
+        schema(Json::object()), Access::Read, [&session](const Json&) {
+            Json arr = Json::array();
+            for (const std::string& n : list_scene_files(session)) arr.push(n);
+            return ToolResult::text(arr.dump());
         });
     {
         Json p = Json::object();

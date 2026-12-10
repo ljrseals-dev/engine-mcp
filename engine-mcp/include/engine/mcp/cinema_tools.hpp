@@ -2,7 +2,8 @@
 
 // Modern Cinema toolset: lets an MCP client (cloud or offline model) build and tune a
 // 2.5D lit-pixel scene and render it. All edits are transactional: a failed edit changes
-// nothing, a successful edit can be undone.
+// nothing, a successful edit can be undone. Scenes can be saved to and loaded from JSON
+// files in a designated scenes directory.
 
 #include "engine/cinema/cinema.hpp"
 #include "engine/mcp/server.hpp"
@@ -37,14 +38,21 @@ struct CinemaDocument {
 inline constexpr std::size_t kMaxCinemaLayers = 16;
 inline constexpr std::size_t kMaxCinemaLights = 8;
 inline constexpr std::size_t kMaxUndoDepth = 64;
+inline constexpr std::size_t kMaxSceneNameLength = 48;
+// Scene file format version written by cinema_save_scene.
+inline constexpr int kSceneFormatVersion = 1;
 
 class CinemaSession {
 public:
     // `output_dir` is where cinema_render may save stage PPMs; empty disables saving.
-    explicit CinemaSession(std::string output_dir = {}) : output_dir_(std::move(output_dir)) {}
+    // `scenes_dir` is where cinema_save_scene / cinema_load_scene read and write JSON;
+    // empty disables persistence tools (they return a clear error).
+    explicit CinemaSession(std::string output_dir = {}, std::string scenes_dir = {})
+        : output_dir_(std::move(output_dir)), scenes_dir_(std::move(scenes_dir)) {}
 
     [[nodiscard]] const CinemaDocument& document() const noexcept { return doc_; }
     [[nodiscard]] const std::string& output_dir() const noexcept { return output_dir_; }
+    [[nodiscard]] const std::string& scenes_dir() const noexcept { return scenes_dir_; }
     [[nodiscard]] std::size_t undo_depth() const noexcept { return undo_.size(); }
     [[nodiscard]] std::size_t redo_depth() const noexcept { return redo_.size(); }
 
@@ -66,6 +74,7 @@ private:
     std::vector<CinemaDocument> undo_;
     std::vector<CinemaDocument> redo_;
     std::string output_dir_;
+    std::string scenes_dir_;
 };
 
 // Registers the cinema_* tools. `session` must outlive the registry's use.
