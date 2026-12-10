@@ -1,5 +1,7 @@
 // MPC SERVER toolset: lets an MCP client (cloud or offline model) build and tune a
+
 // 2.5D lit-pixel scene and render it. All edits are transactional: a failed edit changes
+
 // nothing, a successful edit can be undone.
 
 
